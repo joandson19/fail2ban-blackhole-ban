@@ -1,0 +1,255 @@
+#!/usr/bin/python3
+"""IPv4 Linux/RouterOS v7 blackhole action for Fail2Ban."""
+import configparser
+import fcntl
+import ipaddress
+import json
+import os
+import platform
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+
+import routeros_api
+
+VERSION = "2.1.0"
+STATE_DIR = "/var/lib/blackhole-ban"
+DB_FILE = STATE_DIR + "/state.sqlite3"
+LOCK_FILE = STATE_DIR + "/operation.lock"
+CONFIG = "/etc/fail2ban/blackhole-ban.conf"
+PROPLIST = ".id,dst-address,comment,blackhole,dynamic,static,routing-table"
+
+def settings():
+    cfg = configparser.ConfigParser(interpolation=None)
+    if not cfg.read(CONFIG):
+        raise RuntimeError("Missing " + CONFIG)
+    router = cfg["router"]
+    general = cfg["general"]
+    host = router["host"].strip()
+    username = router["username"]
+    password = router["password"]
+    if not host or not username or not password or password == "CHANGE_ME":
+        raise ValueError("Configure RouterOS credentials")
+    protocol = int(general.get("route_protocol", "200"))
+    if not 1 <= protocol <= 255:
+        raise ValueError("Invalid routing protocol")
+    owner = general.get("owner", "").strip() or platform.node().split(".")[0]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner):
+        raise ValueError("Invalid owner")
+    nets = "0.0.0.0/8 127.0.0.0/8 169.254.0.0/16 224.0.0.0/4 240.0.0.0/4 "
+    nets += "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 "
+    nets += general.get("protected_networks", "")
+    return host, username, password, str(protocol), "Ban-Fail2Ban-" + owner, [
+        ipaddress.IPv4Network(n) for n in nets.split()
+    ], general.get("jails", "").split()
+
+def log(message):
+    print("[blackhole-ban] " + message, flush=True)
+
+def validate_ip(value):
+    return str(ipaddress.IPv4Address(value))
+
+def validate_jail(value):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+        raise ValueError("Invalid jail name")
+    return value
+
+def protected(ip):
+    return any(ipaddress.IPv4Address(ip) in net for net in settings()[5])
+
+@contextmanager
+def state():
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    with open(LOCK_FILE, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        db = sqlite3.connect(DB_FILE)
+        try:
+            db.execute("CREATE TABLE IF NOT EXISTS bans (jail TEXT NOT NULL, ip TEXT NOT NULL, PRIMARY KEY(jail, ip))")
+            db.commit()
+            yield db
+        finally:
+            db.close()
+
+def connect_pool():
+    host, user, password, *_ = settings()
+    return routeros_api.RouterOsApiPool(host, username=user, password=password, plaintext_login=True)
+
+@contextmanager
+def router_session():
+    pool = connect_pool()
+    try:
+        yield pool.get_api().get_resource("/ip/route")
+    finally:
+        pool.disconnect()
+
+def ip_command(*args):
+    return subprocess.run(["ip", "-4", *args], check=True, capture_output=True, text=True, timeout=10).stdout
+
+def local_routes():
+    protocol = settings()[3]
+    result = set()
+    for route in json.loads(ip_command("-j", "route", "show", "table", "main", "type", "blackhole", "proto", protocol)):
+        dst = route.get("dst")
+        if dst and dst != "default":
+            net = ipaddress.IPv4Network(dst)
+            if net.prefixlen == 32:
+                result.add(str(net.network_address))
+    return result
+
+def local_add(ip):
+    if ip not in local_routes():
+        ip_command("route", "add", "blackhole", ip + "/32", "proto", settings()[3], "table", "main")
+
+def local_remove(ip):
+    if ip in local_routes():
+        ip_command("route", "del", "blackhole", ip + "/32", "proto", settings()[3], "table", "main")
+
+def is_managed_route(route):
+    return (route.get("comment") == settings()[4]
+            and route.get("blackhole") == ""
+            and route.get("dynamic") == "false"
+            and route.get("static") == "true"
+            and route.get("routing-table") == "main")
+
+def route_query(routes, **filters):
+    return routes.call("print", {".proplist": PROPLIST}, filters)
+
+def remote_add(routes, ip):
+    comment = settings()[4]
+    dst = ip + "/32"
+    if not any(is_managed_route(r) for r in route_query(routes, dst_address=dst, comment=comment)):
+        routes.add(dst_address=dst, routing_table="main", comment=comment, blackhole="")
+
+def remote_remove(routes, ip):
+    for route in route_query(routes, dst_address=ip + "/32", comment=settings()[4]):
+        if is_managed_route(route):
+            routes.remove(id=route["id"])
+
+def add(db, ip, jail):
+    if protected(ip):
+        log("Protected IP: " + ip)
+        return
+    db.execute("INSERT OR IGNORE INTO bans VALUES (?,?)", (jail, ip))
+    db.commit()
+    errors = []
+    try:
+        local_add(ip)
+    except Exception as exc:
+        errors.append("Linux: " + str(exc))
+    try:
+        with router_session() as routes:
+            remote_add(routes, ip)
+    except Exception as exc:
+        errors.append("RouterOS: " + str(exc))
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    log("BAN " + ip + " jail=" + jail)
+
+def remove(db, ip, jail):
+    if db.execute("SELECT 1 FROM bans WHERE ip=? AND jail!=?", (ip, jail)).fetchone():
+        db.execute("DELETE FROM bans WHERE jail=? AND ip=?", (jail, ip))
+        db.commit()
+        return
+    if not db.execute("SELECT 1 FROM bans WHERE jail=? AND ip=?", (jail, ip)).fetchone():
+        return
+    with router_session() as routes:
+        remote_remove(routes, ip)
+    local_remove(ip)
+    db.execute("DELETE FROM bans WHERE jail=? AND ip=?", (jail, ip))
+    db.commit()
+    log("UNBAN " + ip + " jail=" + jail)
+
+def snapshot_remote(routes):
+    remote = {}
+    for row in route_query(routes, comment=settings()[4]):
+        if is_managed_route(row):
+            net = ipaddress.IPv4Network(row["dst-address"])
+            if net.prefixlen == 32:
+                remote.setdefault(str(net.network_address), []).append(row["id"])
+    return remote
+
+def flush(db, jail):
+    start = time.monotonic()
+    own = {r[0] for r in db.execute("SELECT ip FROM bans WHERE jail=?", (jail,))}
+    other = {r[0] for r in db.execute("SELECT ip FROM bans WHERE jail!=?", (jail,))}
+    targets = own - other
+    if targets:
+        with router_session() as routes:
+            remote = snapshot_remote(routes)
+            for ip in targets:
+                for ident in remote.get(ip, []):
+                    routes.remove(id=ident)
+        existing = local_routes()
+        for ip in targets & existing:
+            ip_command("route", "del", "blackhole", ip + "/32", "proto", settings()[3], "table", "main")
+    db.execute("DELETE FROM bans WHERE jail=?", (jail,))
+    db.commit()
+    log("FLUSH jail=%s targets=%d elapsed=%.3fs" % (jail, len(targets), time.monotonic()-start))
+
+def live_bans():
+    jails = os.environ.get("BLACKHOLE_JAILS", "").split() or settings()[6]
+    if not jails:
+        raise RuntimeError("Configure every participating jail")
+    result = set()
+    for jail in jails:
+        validate_jail(jail)
+        actions = subprocess.check_output(["fail2ban-client", "get", jail, "actions"], text=True, timeout=10)
+        if not re.search(r"\bmkblackhole(?:\.py)?\b", actions):
+            raise RuntimeError("Unexpected action in " + jail)
+        ips = subprocess.check_output(["fail2ban-client", "get", jail, "banip"], text=True, timeout=10)
+        result.update((jail, validate_ip(ip)) for ip in ips.split())
+    return result
+
+def audit_reconcile(db, actual, apply=False):
+    stored = set(db.execute("SELECT jail, ip FROM bans"))
+    expected = {ip for _, ip in stored}
+    local = local_routes()
+    with router_session() as routes:
+        remote = snapshot_remote(routes)
+        report = dict(expected=len(expected), local=len(local), remote=sum(map(len, remote.values())),
+                      missing_local=sorted(expected-local), missing_remote=sorted(expected-set(remote)),
+                      orphan_local=sorted(local-expected), orphan_remote=sorted(set(remote)-expected),
+                      duplicates={ip:len(ids) for ip,ids in remote.items() if len(ids)>1},
+                      missing_state=sorted(actual-stored), extra_state=sorted(stored-actual))
+        print(json.dumps(report, indent=2), flush=True)
+        if apply:
+            if any(report[k] for k in ("missing_local","missing_remote","orphan_local","duplicates","missing_state","extra_state")):
+                raise RuntimeError("Inconsistent state; no changes made")
+            for ip in report["orphan_remote"]:
+                for ident in remote[ip]:
+                    routes.remove(id=ident)
+                    log("Removed orphan " + ip)
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--version"]:
+        print(VERSION)
+        return
+    settings()
+    if args == ["audit"] or args in (["reconcile","--dry-run"], ["reconcile","--apply"]):
+        actual = live_bans()
+        with state() as db:
+            audit_reconcile(db, actual, args[-1]=="--apply")
+        return
+    with state() as db:
+        if len(args)==3 and args[0] in ("add","remove"):
+            {"add":add,"remove":remove}[args[0]](db, validate_ip(args[1]), validate_jail(args[2]))
+        elif len(args)==2 and args[0]=="flush":
+            flush(db, validate_jail(args[1]))
+        elif args==["status"]:
+            for jail, count in db.execute("SELECT jail,COUNT(*) FROM bans GROUP BY jail"):
+                log("Jail %s: %d" % (jail,count))
+            log("Managed local routes: %d" % len(local_routes()))
+        else:
+            raise ValueError("Usage: blackhole-ban add/remove IP JAIL | flush JAIL | status | audit | reconcile --dry-run/--apply | --version")
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except Exception as exc:
+        print("[blackhole-ban] ERROR: " + str(exc), file=sys.stderr)
+        sys.exit(1)
