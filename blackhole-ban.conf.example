@@ -1,0 +1,14 @@
+[router]
+host = 192.0.2.1
+username = fail2ban
+password = CHANGE_ME
+
+[general]
+# Blank defaults to the short hostname; choose a unique owner on shared routers.
+owner =
+# Reserve this protocol exclusively for this application.
+route_protocol = 200
+# Space-separated additional IPv4 networks belonging to your infrastructure.
+protected_networks =
+# All jails using mkblackhole; replace this example.
+jails = sshd
