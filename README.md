@@ -6,7 +6,7 @@ Synchronizes IPv4 host blackhole routes on Linux and RouterOS with Fail2Ban jail
 
 ## Requirements
 
-Linux, Python 3 with SQLite, iproute2, Fail2Ban and RouterOS-api. The original implementation was tested with Fail2Ban 1.0.2, RouterOS v7 and RouterOS-api 0.21.0. The standalone packaging revision was validated in production with matching SHA-256 hashes, successful ban/unban events and a clean audit of 104 active bans. No previous version, Zabbix, Proxmox or ISP-specific network is required.
+Linux, Python 3 with SQLite, iproute2, Fail2Ban and RouterOS-api. The original implementation was tested with Fail2Ban 1.0.2, RouterOS v7 and RouterOS-api 0.21.0. The standalone packaging revision was validated in production with matching SHA-256 hashes, successful ban/unban events and a clean consistency audit. No previous version, Zabbix, Proxmox or ISP-specific network is required.
 
 Use a dedicated RouterOS account with the minimum necessary permissions and restrict API access to a trusted management network. The conventional API is not TLS encrypted. Blackhole routes affect all traffic toward the destination; verify routing and BGP export policies before deployment.
 
@@ -96,20 +96,94 @@ Audit compares local SQLite membership, current Fail2Ban bans, protocol-tagged L
 
 Back up the executable, action files, jail overrides and SQLite database. Keep the same owner and route protocol if adopting existing managed routes. Stop Fail2Ban using its existing action during an approved maintenance window, verify its managed routes and state are cleared, install the candidate, configure it, validate and restart. Audit after restored bans finish. Do not remove unrelated or ambiguous routes. Rollback requires stopping with the current action, verifying state, restoring the backed-up configuration and executable, then starting and auditing again.
 
-## Historical benchmark
+## Performance testing and analysis
 
-The original deployed versions produced these results in one environment; they are not guarantees for the new standalone package.
+Measure performance on your own installation rather than relying on fixed benchmarks. Results depend on the number of unique blocked addresses, jail overlap, network latency, RouterOS load, Linux storage and the selected action mode.
 
-| Operation | Observed time |
-|---|---:|
-| Original shutdown (94 bans) | 86.351 s |
-| 2.0.2 shutdown (97 bans) | 3.602 s |
-| 2.0.2 second shutdown | 3.231 s |
-| 2.1.0 incremental native shutdown (107 bans) | 2.984 s |
-| 2.1.0 public native restore (first to last log) | approx. 80 s |
-| 2.1.0 native restore (105 bans, first to last log) | approx. 80 s |
-| 2.1.0 audit (105 bans) | 1.330 s |
-| 2.1.0 orphan cleanup (41 routes) | 1.941 s |
+### Baseline and consistency checks
+
+Run as root while Fail2Ban is active and ban restoration is complete:
+
+```sh
+blackhole-ban status
+time blackhole-ban audit
+time blackhole-ban reconcile --dry-run
+```
+
+Record the elapsed wall-clock time (`real`) and the counts reported by each command. A dry-run does not modify routes. Repeat the measurements under comparable conditions.
+
+Example of a healthy audit (illustrative values, not measured performance):
+
+```json
+{
+  "expected": 3,
+  "local": 3,
+  "remote": 3,
+  "missing_local": [],
+  "missing_remote": [],
+  "orphan_local": [],
+  "orphan_remote": [],
+  "duplicates": {},
+  "missing_state": [],
+  "extra_state": []
+}
+```
+
+| Field | Interpretation |
+|---|---|
+| expected | Unique IPv4 addresses recorded in the local state database |
+| local | Managed Linux blackhole routes |
+| remote | Managed RouterOS routes, including duplicates |
+| missing_local / missing_remote | Expected addresses without a corresponding route |
+| orphan_local / orphan_remote | Managed routes not represented in the state database |
+| duplicates | Remote addresses with multiple managed routes |
+| missing_state / extra_state | Differences between active Fail2Ban jail membership and SQLite |
+
+Equal counts alone are insufficient: all discrepancy arrays and the duplicates object should also be empty. A discrepancy during active ban/unban processing may be transient; repeat the audit when the system is quiet. Investigate persistent differences before attempting reconciliation.
+
+### Service lifecycle measurements
+
+Use an isolated test environment or an approved maintenance window. Stopping Fail2Ban can temporarily remove protection, including unrelated jail actions. Ensure independent protection and management access are available. Do not run this test on a live network solely to collect a benchmark.
+
+Record the initial audit and number of unique bans. Then measure shutdown and inspect the managed local state:
+
+```sh
+time systemctl stop fail2ban
+systemctl is-active fail2ban
+blackhole-ban status
+```
+
+Verify that managed local routes and jail membership have been cleared. Inspect the RouterOS routes belonging to your configured owner separately; unrelated routes must remain untouched.
+
+Start the service and inspect the lifecycle logs:
+
+```sh
+START=$(date '+%Y-%m-%d %H:%M:%S')
+time systemctl start fail2ban
+journalctl -u fail2ban --since "$START" --no-pager
+```
+
+The systemctl start duration is not the full restoration duration. In native mode, use the timestamps of the first and last restored BAN events as an approximate restoration interval, provided no unrelated new bans are mixed into the sample. After restoration finishes, verify the result:
+
+```sh
+blackhole-ban status
+time blackhole-ban audit
+```
+
+The shell action may log to the Fail2Ban log rather than the systemd journal, depending on logging configuration. Inspect the configured log destination when necessary.
+
+### Interpreting performance
+
+| Measurement | What to investigate if slow |
+|---|---|
+| Shutdown | Number of routes removed, API latency and router load |
+| Restoration | Per-address route queries and inserts, jail overlap and API round trips |
+| Audit | RouterOS route-table size, API response latency and local processing |
+| Dry-run | Snapshot collection and state comparison |
+
+For an approximate restoration throughput, divide the number of restored unique addresses by the measured restoration interval in seconds. For example, 60 unique restored addresses in 30 seconds would yield 2 addresses/s; these are hypothetical figures, not a project benchmark.
+
+When comparing native and shell actions, use the same test host, router, jail configuration and initial ban population. Record the action mode, software versions, number of unique addresses, elapsed times and final audit result. Do not interpret an apparently faster run with missing routes as a successful optimization.
 
 ## Known limitations
 
