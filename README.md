@@ -2,7 +2,7 @@
 
 **2.1.0 release candidate (standalone packaging).**
 
-Synchronizes IPv4 host blackhole routes on Linux and RouterOS with Fail2Ban jail membership. Uses SQLite and an advisory lock to coordinate shared bans. Supports batch flush, audit, conservative orphan reconciliation and an optional native Python action with reusable RouterOS sessions.
+Synchronizes IPv4 host blackhole routes on Linux and RouterOS with Fail2Ban jail membership. Uses SQLite and an advisory lock to coordinate shared bans. Supports batch flush, audit, conservative orphan reconciliation and a recommended native Python action with reusable RouterOS sessions and an alternative shell-based action.
 
 ## Requirements
 
@@ -17,14 +17,14 @@ git clone https://github.com/joandson19/fail2ban-blackhole-ban.git
 cd fail2ban-blackhole-ban
 ```
 
-## Fresh installation
+## Fresh installation (recommended native Python action)
 
 Install Fail2Ban and iproute2 through your distribution, and install the dependency in requirements.txt into the Python environment used by the action. Respect distribution restrictions on system Python packages. On a fresh installation, run as root from this directory:
 
 ```sh
 install -m 700 blackhole-ban /usr/bin/blackhole-ban
 install -m 600 blackhole-ban.conf.example /etc/fail2ban/blackhole-ban.conf
-install -m 644 mkblackhole.conf /etc/fail2ban/action.d/mkblackhole.conf
+install -m 644 mkblackhole.py /etc/fail2ban/action.d/mkblackhole.py
 ```
 
 Do not overwrite an existing configuration. Edit /etc/fail2ban/blackhole-ban.conf and replace example credentials and address. Never commit the resulting configuration.
@@ -46,18 +46,37 @@ Example jail override in /etc/fail2ban/jail.d/blackhole.local:
 ```ini
 [sshd]
 enabled = true
-banaction = mkblackhole
+action = mkblackhole.py
 ```
 
-Adjust jail names and existing action settings as needed; do not overwrite unrelated actions. Run fail2ban-client -t before restarting Fail2Ban.
+Adjust jail names and list every participating jail in the configuration file. The action setting replaces the jail's action list, so explicitly preserve any additional actions you need. Run fail2ban-client -t before restarting Fail2Ban. The native adapter was validated on the standalone package in production.
 
-### Optional native action
+### File responsibilities
+
+| File | Purpose |
+|---|---|
+| `/usr/bin/blackhole-ban` | Required core implementation and administrative CLI |
+| `/etc/fail2ban/blackhole-ban.conf` | Required private site configuration |
+| `/etc/fail2ban/action.d/mkblackhole.py` | Recommended native action; loads the core within Fail2Ban and reuses an API session per jail |
+| `/etc/fail2ban/action.d/mkblackhole.conf` | Alternative shell action; not required for native mode |
+
+### Alternative shell action (compatibility mode only)
+
+Use this instead of the native action if you specifically need external command execution:
 
 ```sh
-install -m 644 mkblackhole.py /etc/fail2ban/action.d/mkblackhole.py
+install -m 644 mkblackhole.conf /etc/fail2ban/action.d/mkblackhole.conf
 ```
 
-Set action = mkblackhole.py in each participating jail instead of the shell action. Validate configuration before restarting. This replaces the jail's action list, so preserve any additional actions explicitly if needed. The native adapter was validated on the standalone package in production.
+Example jail override:
+
+```ini
+[sshd]
+enabled = true
+action = mkblackhole[name=sshd]
+```
+
+Use the actual jail name for each action instance. The shell mode starts an external process and opens a new API session for individual ban/unban operations. Do not enable both blackhole actions in the same jail. Both modes require the core executable and private configuration. Validate with `fail2ban-client -t` before restarting. The recommended mode is the native Python action described above.
 
 ## Commands
 
